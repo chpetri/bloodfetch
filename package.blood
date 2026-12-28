@@ -1,7 +1,7 @@
-/// `bloodfetch`: system facts next to a shaded drop of blood, without starting a single process.
+/// `bloodfetch`: system facts next to the system's logo, filled with blood.
 Package {
     name: "bloodfetch"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "bloodfetch.main"
-    ffi: Ffi { symbols: ["statvfs"] }
+    ffi: Ffi { symbols: ["statvfs", "tcgetattr", "tcsetattr"] }
 }

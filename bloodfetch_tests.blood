@@ -5,6 +5,7 @@ test "field reads os-release and proc styles" {
     assert field("MemTotal:       16136396 kB\nMemFree: 1 kB", "MemTotal") == "16136396 kB"
     assert field("PRETTY_NAME=x", "NAME") == ""
     assert field("model\nmodel name\t: A: B\n", "model name\t") == "A: B"
+    assert field("ID='arch'", "ID") == "arch" && field("NAME=Bob's", "NAME") == "Bob's" && field("NAME=\"", "NAME") == "\""
     assert field("", "NAME") == "" && field("NAME", "NAME") == ""
 }
 
@@ -87,7 +88,7 @@ test "meters are always as wide as asked" (_seed: u64, mut random: std.Tape) {
 
 priv fn sample() -> Facts {
     let long: str = "a very long value that has to be cut somewhere on narrow terminals, äöü"
-    Facts { system: "arch", user: "ana", host: "box", list: [
+    Facts { system: "arch", user: "ana", host: "a-host-name-longer-than-a-narrow-terminal", list: [
         Fact { key: "os", text: "Arch Linux", part: .None },
         Fact { key: "gpu", text: long, part: .None },
         Fact { key: "memory", text: "1.0 / 2.0 GiB", part: .Some(0.5) },
@@ -190,4 +191,32 @@ test "boot facts hold for one boot only" {
     assert recall_fixed("b1\nLaptop\nCPU\n/t\nend", "b2") is .None
     assert recall_fixed("b1\nLaptop\nCPU\n/t", "b1") is .None
     assert recall_fixed("\n\n\n\nend", "") is .None
+}
+
+test "two batteries count as one" {
+    provide { std.sys.MemFs } {
+        for (name, level, status) in [("BAT0", "5", "Not charging"), ("BAT1", "95", "Discharging"), ("AC", "1", "")] {
+            std.sys.Fs.make_dir_all("/sys/class/power_supply/$name")?
+            std.sys.write_text("/sys/class/power_supply/$name/capacity", level)?
+            std.sys.write_text("/sys/class/power_supply/$name/status", status)?
+        }
+        let .Some(c) = charge() else { fail NotFound {} }
+        assert c.percent == 50 && c.arrow == " ↓"
+    }
+}
+
+test "a sensor that moved is found again" {
+    provide { std.sys.MemFs } {
+        for (dir, name, temp) in [("hwmon1", "nvme", "70000"), ("hwmon2", "k10temp", "44000")] {
+            std.sys.Fs.make_dir_all("/sys/class/hwmon/$dir")?
+            std.sys.write_text("/sys/class/hwmon/$dir/name", name)?
+            std.sys.write_text("/sys/class/hwmon/$dir/temp1_input", temp)?
+        }
+        std.sys.Fs.make_dir_all("/proc/sys/kernel/random")?
+        std.sys.write_text("/proc/sys/kernel/random/boot_id", "b1")?
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.write_text("/c/boot", "b1\nLaptop\nCPU\n/sys/class/hwmon/hwmon1\nend")?
+        let .Some(f) = heat(fixed_facts("/c/boot").sensor) else { fail NotFound {} }
+        assert f.text == "44 °C"
+    }
 }

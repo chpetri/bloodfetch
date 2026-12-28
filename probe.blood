@@ -30,7 +30,8 @@ priv fn head(path: str, max: u64) -> str needs { std.sys.Fs } {
     }
 }
 
-/// The text after `key` on the first line that starts with it, without quotes, `:` or `=`.
+/// The text after `key` and `:` or `=` on the first line that starts with it, without the quotes
+/// around it.
 pub fn field(text: str, key: str) -> str {
     let d: [u8] = text
     let at: u64 = 0
@@ -40,7 +41,12 @@ pub fn field(text: str, key: str) -> str {
         // Both ends of a line and of an ASCII key are character boundaries.
         if end - start <= key.len() || !text[start..end].starts_with(key) { continue }
         let mark: u8 = d[start + key.len()]
-        if mark == '=' || mark == ':' { return text[start + key.len() + 1..end].trim().replace("\"", "") }
+        if mark == '=' || mark == ':' {
+            let v: str = text[start + key.len() + 1..end].trim()
+            let n: u64 = v.len()
+            let quoted: bool = n > 1 && v.byte(0) == v.byte(n - 1) && (v.byte(0) == '"' || v.byte(0) == '\'')
+            return if quoted { v[1..n - 1].clone() } else { v }
+        }
     }
     ""
 }
@@ -163,7 +169,8 @@ const FLATPAK: str = "/var/lib/flatpak/app"
 /// The facts worth remembering between runs.
 pub struct Slow { pub packages: str, pub cards: Vec<str> }
 
-/// What cannot change before the next boot: `sensor` is the CPU temperature file, or empty.
+/// What cannot change before the next boot: `sensor` is the folder of the CPU's
+/// temperature, or empty.
 pub struct Fixed { pub boot: str, pub machine: str, pub cpu: str, pub sensor: str }
 
 /// The boot-long facts in `text`, unless they are from another boot or cut short.
@@ -175,7 +182,10 @@ pub fn recall_fixed(text: str, boot: str) -> Option<Fixed> {
 
 priv fn fixed_facts(cache: str) -> Fixed needs { std.sys.Fs } {
     let boot: str = head("/proc/sys/kernel/random/boot_id", 64)
-    if cache != "" && recall_fixed(head(cache, 1024), boot) is .Some(hit) { return hit }
+    if cache != "" && recall_fixed(head(cache, 1024), boot) is .Some(hit) {
+        // A driver loaded anew gets another number.
+        if cpu_sensor(hit.sensor) { return hit }
+    }
     let fresh: Fixed = Fixed { boot: boot.clone(), machine: head("/sys/class/dmi/id/product_name", 256), cpu: cpu(), sensor: sensor() }
     // A driver may still be loading early in the boot, so an incomplete answer is not kept.
     if cache != "" && boot != "" && fresh.cpu != "" && fresh.sensor != "" {
@@ -263,19 +273,21 @@ priv fn graphics() -> (Vec<str>, Vec<Fact>) needs { std.sys.Fs } {
     (ids, screens)
 }
 
-/// The CPU's temperature file.
+priv fn cpu_sensor(dir: str) -> bool needs { std.sys.Fs } {
+    let name: str = head("$dir/name", 32)
+    name == "coretemp" || name == "k10temp" || name == "zenpower"
+}
+
 priv fn sensor() -> str needs { std.sys.Fs } {
     for e in std.sys.Fs.list("/sys/class/hwmon") ?? [] {
         let dir: str = "/sys/class/hwmon/${e.name}"
-        let name: str = head("$dir/name", 32)
-        if name == "coretemp" || name == "k10temp" || name == "zenpower" { return "$dir/temp1_input" }
+        if cpu_sensor(dir) { return dir }
     }
     ""
 }
 
-priv fn heat(path: str) -> Option<Fact> needs { std.sys.Fs } {
-    if path == "" { return .None }
-    let c: u64 = number(head(path, 16)) / 1000
+priv fn heat(dir: str) -> Option<Fact> needs { std.sys.Fs } {
+    let c: u64 = number(head("$dir/temp1_input", 16)) / 1000
     if c == 0 { return .None }
     .Some(Fact { key: "heat", text: "$c °C", part: .Some(c.to_f64() / 100.0) })
 }
@@ -297,15 +309,21 @@ pub fn recall_charge(text: str, boot: str, now: u64) -> Option<Charge> {
 }
 
 priv fn charge() -> Option<Charge> needs { std.sys.Fs } {
+    let n: u64 = 0
+    let sum: u64 = 0
+    let arrow: str = ""
     for e in std.sys.Fs.list("/sys/class/power_supply") ?? [] {
         if !e.name.starts_with("BAT") { continue }
         let dir: str = "/sys/class/power_supply/${e.name}"
         let level: str = head("$dir/capacity", 8)
         if level == "" { continue }
-        let arrow: str = match head("$dir/status", 24) { "Charging" => " ↑", "Discharging" => " ↓", _ => "" }
-        return .Some(Charge { percent: number(level), arrow })
+        n += 1
+        sum += number(level)
+        // One battery at work decides, the other one often idles.
+        match head("$dir/status", 24) { "Charging" => arrow = " ↑", "Discharging" => arrow = " ↓", _ => {} }
     }
-    .None
+    // shortcut: every battery counts the same, weigh by energy_full if sizes that differ matter.
+    if n == 0 { .None } else { .Some(Charge { percent: sum / n, arrow }) }
 }
 
 /// `now` is the uptime in seconds, which also counts sleep.
