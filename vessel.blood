@@ -11,7 +11,7 @@ const PIXELS: u64 = 660
 /// empty. `top` and `foot` are the rows between which the blood rises.
 pub struct Vessel { pub blood: [u8; 660], pub glass: [u8; 660], pub top: f64, pub foot: f64 }
 
-@derive(Copy, std.Eq)
+@derive(Copy)
 priv enum Shape { Arch, Debian, Fedora, Manjaro, Ubuntu }
 
 const DROP: Vessel = drop()
@@ -58,13 +58,13 @@ priv fn covers(shape: Shape, x: f64, y: f64) -> bool {
             let door: f64 = (t - 0.60) / 0.40
             let open: bool = door > 0.0 && ax < 3.9 * door.sqrt()
             // The feet curve inwards at the bottom.
-            let lift: f64 = if door > 0.55 { (door - 0.55) * 4.5 } else { 0.0 }
-            ax < 0.6 + 10.6 * t && !open && !(t > 0.86 && ax < 3.9 + lift * 1.4)
+            let curl: bool = t > 0.86 && ax < 3.9 + (door - 0.55) * 6.3
+            ax < 0.6 + 10.6 * t && !open && !curl
         }
         .Debian => {
             // A swirl: the radius shrinks as the arm winds inwards.
             let turn: f64 = std.f64.atan2(y, -x) / 6.28318
-            for k in 0..3u64 {
+            for k in 1..3u64 {
                 let along: f64 = turn + k.to_f64() - 0.62
                 if along < 0.0 || along > 1.62 { continue }
                 let mid: f64 = 1.6 + 5.4 * along
@@ -85,9 +85,9 @@ priv fn covers(shape: Shape, x: f64, y: f64) -> bool {
             !(stem || bar || hook || tail)
         }
         .Manjaro => {
-            if ax > 10.9 || y.abs() > 10.9 { return false }
-            let post: bool = within(x, -10.9, -4.2) || within(x, 4.2, 10.9)
-            let short: bool = within(x, -3.2, 3.2) && y > -3.2
+            if y.abs() > 10.9 { return false }
+            let post: bool = ax > 4.2
+            let short: bool = ax < 3.2 && y > -3.2
             let lintel: bool = x < 3.2 && y < -4.2
             post || short || lintel
         }
@@ -129,7 +129,7 @@ priv fn cast_glass(shape: Shape) -> Vessel {
             let sx: i64 = (i % ART_COLS).to_i64() + dx
             let sy: i64 = (i / ART_COLS).to_i64() + dy
             let inside: bool = sx >= 0 && sx < 22 && sy >= 0 && sy < 30 && solid[(sy * 22 + sx).to_u64()]
-            if inside || k == 12 { continue }
+            if inside { continue }
             let w: f64 = 1.0 / (dx * dx + dy * dy).to_f64()
             nx += dx.to_f64() * w
             ny += dy.to_f64() * w
