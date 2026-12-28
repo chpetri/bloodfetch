@@ -1,0 +1,173 @@
+/// The glass that holds the blood: a drop, or the logo of the running system. Every shape is a
+/// formula the compiler turns into tables of light and shadow, so nothing is computed at run time.
+namespace bloodfetch
+
+pub const ART_COLS: u64 = 22
+/// Two pixels share a cell.
+pub const ART_ROWS: u64 = 15
+const TALL: u64 = 30
+const PIXELS: u64 = 660
+
+/// Light from 1 to 64 for each pixel, 0 outside: `blood` where it is full, `glass` where it is
+/// empty. `top` and `foot` are the rows between which the blood rises.
+pub struct Vessel { pub blood: [u8; 660], pub glass: [u8; 660], pub top: f64, pub foot: f64 }
+
+@derive(Copy, std.Eq)
+priv enum Shape { Arch, Debian, Fedora, Manjaro, Ubuntu }
+
+const DROP: Vessel = drop()
+const ARCH: Vessel = cast_glass(.Arch)
+const DEBIAN: Vessel = cast_glass(.Debian)
+const FEDORA: Vessel = cast_glass(.Fedora)
+const MANJARO: Vessel = cast_glass(.Manjaro)
+const UBUNTU: Vessel = cast_glass(.Ubuntu)
+
+/// The vessel called `name`, or `None` when there is no such logo.
+pub fn vessel_named(name: str) -> Option<Vessel> {
+    match name {
+        "drop" => .Some(DROP),
+        "arch" => .Some(ARCH),
+        "debian" => .Some(DEBIAN),
+        "fedora" => .Some(FEDORA),
+        "manjaro" => .Some(MANJARO),
+        "ubuntu" => .Some(UBUNTU),
+        _ => .None,
+    }
+}
+
+/// The vessel for a system: `ids` is its own name and those it descends from, nearest first. The
+/// drop stands in for a system without a logo here.
+pub fn vessel_for(ids: str) -> Vessel {
+    for id in ids.split(" ") {
+        if vessel_named(id) is .Some(v) { return v }
+    }
+    DROP
+}
+
+priv fn sq(x: f64) -> f64 { x * x }
+
+priv fn within(x: f64, lo: f64, hi: f64) -> bool { x >= lo && x <= hi }
+
+/// Whether the point is part of the logo; (0, 0) is its middle, 11 its half width.
+priv fn covers(shape: Shape, x: f64, y: f64) -> bool {
+    let ax: f64 = x.abs()
+    let r: f64 = (x * x + y * y).sqrt()
+    match shape {
+        .Arch => {
+            let t: f64 = (y + 11.5) / 23.0
+            if t < 0.0 || t > 1.0 { return false }
+            let door: f64 = (t - 0.60) / 0.40
+            let open: bool = door > 0.0 && ax < 3.9 * door.sqrt()
+            // The feet curve inwards at the bottom.
+            let lift: f64 = if door > 0.55 { (door - 0.55) * 4.5 } else { 0.0 }
+            ax < 0.6 + 10.6 * t && !open && !(t > 0.86 && ax < 3.9 + lift * 1.4)
+        }
+        .Debian => {
+            // A swirl: the radius shrinks as the arm winds inwards.
+            let turn: f64 = std.f64.atan2(y, -x) / 6.28318
+            for k in 0..3u64 {
+                let along: f64 = turn + k.to_f64() - 0.62
+                if along < 0.0 || along > 1.62 { continue }
+                let mid: f64 = 1.6 + 5.4 * along
+                let thick: f64 = 0.75 + 0.75 * along * (1.75 - along)
+                if (r - mid).abs() < thick { return true }
+            }
+            false
+        }
+        .Fedora => {
+            if r > 11.0 { return false }
+            // An f with a hook on top and one below.
+            let stem: bool = within(x, -0.6, 2.0) && within(y, -3.6, 5.0)
+            let bar: bool = within(x, -4.0, 5.0) && within(y, -0.9, 1.4)
+            let top: f64 = (sq(x - 4.0) + sq(y + 3.4)).sqrt()
+            let low: f64 = (sq(x + 2.6) + sq(y - 4.4)).sqrt()
+            let hook: bool = within(top, 2.0, 4.6) && y < -3.0 && x > -0.7
+            let tail: bool = within(low, 2.0, 4.6) && y > 4.2 && x < 2.1
+            !(stem || bar || hook || tail)
+        }
+        .Manjaro => {
+            if ax > 10.9 || y.abs() > 10.9 { return false }
+            let post: bool = within(x, -10.9, -4.2) || within(x, 4.2, 10.9)
+            let short: bool = within(x, -3.2, 3.2) && y > -3.2
+            let lintel: bool = x < 3.2 && y < -4.2
+            post || short || lintel
+        }
+        .Ubuntu => {
+            for k in 0..3u64 {
+                let a: f64 = k.to_f64() * 2.094395 + 3.141593
+                let d: f64 = (sq(x - 8.2 * a.cos()) + sq(y - 8.2 * a.sin())).sqrt()
+                if d < 2.7 { return true }
+                if d < 3.8 { return false }
+            }
+            within(r, 4.7, 8.6)
+        }
+    }
+}
+
+/// Blows `shape` as glass: a pixel is lit by the way its nearest edges face.
+priv fn cast_glass(shape: Shape) -> Vessel {
+    let solid: [bool; 660] = [false; 660]
+    let top: f64 = 30.0
+    let foot: f64 = 0.0
+    for i in 0..PIXELS {
+        let y: f64 = (i / ART_COLS).to_f64() + 0.5
+        solid[i] = covers(shape, (i % ART_COLS).to_f64() - 10.5, y - 12.5)
+        if solid[i] {
+            if y - 0.5 < top { top = y - 0.5 }
+            if y + 0.5 > foot { foot = y + 0.5 }
+        }
+    }
+    let blood: [u8; 660] = [0; 660]
+    let glass: [u8; 660] = [0; 660]
+    for i in 0..PIXELS {
+        if !solid[i] { continue }
+        let nx: f64 = 0.0
+        let ny: f64 = 0.0
+        let edge: f64 = 0.0
+        for k in 0..25u64 {
+            let dx: i64 = (k % 5).to_i64() - 2
+            let dy: i64 = (k / 5).to_i64() - 2
+            let sx: i64 = (i % ART_COLS).to_i64() + dx
+            let sy: i64 = (i / ART_COLS).to_i64() + dy
+            let inside: bool = sx >= 0 && sx < 22 && sy >= 0 && sy < 30 && solid[(sy * 22 + sx).to_u64()]
+            if inside || k == 12 { continue }
+            let w: f64 = 1.0 / (dx * dx + dy * dy).to_f64()
+            nx += dx.to_f64() * w
+            ny += dy.to_f64() * w
+            edge += w
+        }
+        let n: f64 = (nx * nx + ny * ny + 0.5).sqrt()
+        let facing: f64 = (nx * -0.6 + ny * -0.75) / n
+        let rim: f64 = clamp01(edge / 3.0)
+        blood[i] = lit(0.42 + 0.40 * facing + 0.10 * (1.0 - rim) + 0.16 * clamp01(facing - 0.55) * 3.0)
+        glass[i] = lit(0.12 + rim * (0.30 + 0.42 * clamp01(facing)))
+    }
+    Vessel { blood, glass, top, foot }
+}
+
+priv fn lit(x: f64) -> u8 { (1.0 + 63.0 * clamp01(x)).to_u8() }
+
+/// The drop, lit from the upper left like a wet, round body.
+priv fn drop() -> Vessel {
+    let blood: [u8; 660] = [0; 660]
+    let glass: [u8; 660] = [0; 660]
+    let high: f64 = 23.0
+    let top: f64 = 1.5
+    for i in 0..PIXELS {
+        let x: f64 = (i % ART_COLS).to_f64() - 10.5
+        let t: f64 = ((i / ART_COLS).to_f64() + 0.5 - top) / high
+        if t <= 0.0 || t >= 1.0 { continue }
+        let curve: f64 = 1.24 * t * (t * (1.0 - t)).sqrt() * high
+        // A flat flank instead of a lone pixel at the widest row.
+        let nx: f64 = x / (if curve > 9.4 { 9.4 } else { curve })
+        if nx <= -1.0 || nx >= 1.0 { continue }
+        let spot: f64 = clamp01(1.3 - (sq((nx + 0.42) / 0.24) + sq((t - 0.60) / 0.13)))
+        let ny: f64 = (t - 0.62) * 2.0
+        let body: f64 = clamp01(nx * -0.46 + ny * -0.42 + (1.0 - nx * nx * 0.92).sqrt() * 0.62)
+        let back: f64 = clamp01((nx - 0.62) * 2.2) * clamp01(ny * 1.3 + 0.35)
+        blood[i] = lit(0.08 + 0.66 * body + 0.35 * back + 0.6 * spot)
+        let side: f64 = if nx < 0.0 { 0.75 } else { 0.42 }
+        glass[i] = lit(0.10 + side * sq(sq(nx)) + 0.12 * (1.0 - t) + 0.8 * spot)
+    }
+    Vessel { blood, glass, top, foot: top + high }
+}

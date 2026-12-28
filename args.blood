@@ -1,0 +1,78 @@
+/// The command line, read by hand: a full option parser would be a third of the program.
+namespace bloodfetch
+
+pub const HELP: str = """
+bloodfetch: system facts next to your system's logo, filled with blood
+
+  --logo NAME    system (default), drop, arch, debian, fedora, manjaro or ubuntu
+  --theme NAME   blood (default), yami, venom, gold or void
+  --beat         let the heart beat until Ctrl-C
+  --seconds N    stop --beat after N seconds
+  --no-art       facts only
+  --plain        plain text, as when piped
+  --force        colour and logo even when piped
+  --no-cache     ask for everything anew
+  --demo         made-up facts, for screenshots
+  --help, --version
+"""
+
+pub struct Args {
+    pub theme: str = "blood"
+    pub logo: str = "system"
+    pub seconds: u64 = 0
+    pub beat: bool = false
+    pub no_art: bool = false
+    pub no_cache: bool = false
+    pub plain: bool = false
+    pub force: bool = false
+    pub demo: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+/// What is wrong with the command line, in words for the user.
+@derive(std.Show)
+pub struct BadArgs { pub why: str }
+
+/// Reads options as `--name value` or `--name=value`; the last one wins.
+pub fn parse_args(list: Vec<str>) -> Args fails { BadArgs } {
+    let a: Args = Args {}
+    let i: u64 = 0
+    while i < list.len() {
+        let word: str = list[i].clone()
+        i += 1
+        let cut: u64 = word.find("=") ?? word.len()
+        let name: str = word[0..cut].clone()
+        if name == "--theme" || name == "--logo" || name == "--seconds" {
+            let value: str = ""
+            if cut < word.len() {
+                value = word[cut + 1..word.len()].clone()
+            } else if i < list.len() {
+                value = list[i].clone()
+                i += 1
+            }
+            if value == "" { fail BadArgs { why: "$name needs a value" } }
+            match name {
+                "--theme" => a.theme = value,
+                "--logo" => a.logo = value,
+                _ => a.seconds = std.num.parse_u64(value) catch {
+                    std.Malformed { .. } => fail BadArgs { why: "--seconds needs a whole number, not '$value'" },
+                    std.Overflow { .. } => fail BadArgs { why: "--seconds $value is too long" },
+                },
+            }
+            continue
+        }
+        match word {
+            "--beat" => a.beat = true,
+            "--no-art" => a.no_art = true,
+            "--no-cache" => a.no_cache = true,
+            "--plain" => a.plain = true,
+            "--force" => a.force = true,
+            "--demo" => a.demo = true,
+            "--help" | "-h" => a.help = true,
+            "--version" | "-V" => a.version = true,
+            _ => fail BadArgs { why: "unknown option '$word'" },
+        }
+    }
+    a
+}

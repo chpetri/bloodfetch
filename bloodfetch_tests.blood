@@ -1,0 +1,193 @@
+namespace bloodfetch
+
+test "field reads os-release and proc styles" {
+    assert field("NAME=\"Arch Linux\"\nID=arch", "NAME") == "Arch Linux"
+    assert field("MemTotal:       16136396 kB\nMemFree: 1 kB", "MemTotal") == "16136396 kB"
+    assert field("PRETTY_NAME=x", "NAME") == ""
+    assert field("model\nmodel name\t: A: B\n", "model name\t") == "A: B"
+    assert field("", "NAME") == "" && field("NAME", "NAME") == ""
+}
+
+test "numbers and units" {
+    assert number("16136396 kB") == 16_136_396
+    assert number("") == 0
+    assert gib(16_777_216) == "16.0"
+    assert gib(1_572_864) == "1.5"
+    assert duration(59) == "0m"
+    assert duration(93_780) == "1d 2h 3m"
+}
+
+test "cpu names lose their noise" {
+    assert tidy_cpu("Intel(R) Core(TM) i5-6500 CPU @ 3.20GHz") == "Intel Core i5-6500"
+}
+
+test "pci names prefer the bracketed one and stay inside their vendor" {
+    let ids: Vec<u8> = std.bytes.of_str("# x\n1002  AMD\n\t9bcc  Wrong\n8086  Intel Corporation\n\t0001  Plain\n\t\t8086 1  Sub\n\t9bcc  Comet Lake [UHD Graphics]\nffff  End\n\t0002  Other\n")
+    assert pci_name(ids, "8086", "9bcc") == "UHD Graphics"
+    assert pci_name(ids, "8086", "0001") == "Plain"
+    assert pci_name(ids, "8086", "0002") == ""
+    assert pci_name(ids, "dead", "0002") == ""
+    assert pci_name([], "8086", "9bcc") == ""
+}
+
+test "pci lookup finds every vendor of a large file" {
+    let hex: str = "0123456789abcdef"
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    text.push_str("# head\n")
+    for v in 0..256u64 {
+        let id: str = "${hex[v / 16..v / 16 + 1]}${hex[v % 16..v % 16 + 1]}00"
+        text.push_str("$id  Vendor $v\n")
+        for d in 0..9u64 { text.push_str("\t000$d  Device $v.$d\n\t\t1234 5678  Sub\n") }
+    }
+    text.push_str("C 00  Class\n\t00  Sub\n")
+    for v in 0..256u64 {
+        let id: str = "${hex[v / 16..v / 16 + 1]}${hex[v % 16..v % 16 + 1]}00"
+        assert pci_name(text, id, "0008") == "Device $v.8"
+    }
+    assert pci_name(text, "0001", "0008") == ""
+}
+
+test "the cache holds until its stamp changes or it is cut short" {
+    let .Some(hit) = recall("s 1\n12 pacman\nIntel A\nAMD B\nend", "s 1") else { fail NotFound {} }
+    assert hit.packages == "12 pacman"
+    assert hit.cards.len() == 2 && hit.cards[1] == "AMD B"
+    assert recall("s 1\n12 pacman\nend", "s 2") is .None
+    assert recall("s 1\n12 pacman\nIntel A\n", "s 1") is .None
+    assert recall("", "") is .None
+}
+
+test "slow facts are written once and refreshed for other cards" {
+    provide { std.sys.MemFs } {
+        let cache: str = "/c/bloodfetch/facts"
+        let _ = slow_facts(["8086:9bcc"], cache)
+        let first: str = std.sys.Fs.read_text(cache)?
+        assert first.ends_with("\nend")
+        std.sys.write_text(cache, first.replace("\nend", "\nremembered\nend"))?
+        let again: Slow = slow_facts(["8086:9bcc"], cache)
+        assert again.cards.len() == 1 && again.cards[0] == "remembered"
+        assert slow_facts(["1002:0001"], cache).cards.len() == 0
+        assert slow_facts(["8086:9bcc"], "").cards.len() == 0
+    }
+}
+
+test "fit cuts on characters" {
+    assert fit("abc", 3) == "abc"
+    assert fit("äöüß", 3) == "äö…"
+    assert fit("abc", 1) == "…"
+    assert fit("abc", 0) == ""
+}
+
+test "meters are always as wide as asked" (_seed: u64, mut random: std.Tape) {
+    let th: Theme = theme_named("blood") ?? fail NotFound {}
+    let part: f64 = random.pick(2000).to_f64() / 1000.0 - 0.5
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    meter(mut out, th, part, 18, false)
+    assert columns(out.to_str()?) == 18
+}
+
+priv fn sample() -> Facts {
+    let long: str = "a very long value that has to be cut somewhere on narrow terminals, äöü"
+    Facts { system: "arch", user: "ana", host: "box", list: [
+        Fact { key: "os", text: "Arch Linux", part: .None },
+        Fact { key: "gpu", text: long, part: .None },
+        Fact { key: "memory", text: "1.0 / 2.0 GiB", part: .Some(0.5) },
+    ] }
+}
+
+/// The visible columns of `line`, escapes left out.
+priv fn visible(line: str) -> u64 {
+    let n: u64 = 0
+    let escape: bool = false
+    for c in line.chars() {
+        if escape { if c >= 0x40 && c != 0x5B { escape = false } }
+        else if c == 0x1B { escape = true }
+        else { n += 1 }
+    }
+    n
+}
+
+test "lines fit the terminal and match height" (_seed: u64, mut random: std.Tape) {
+    let th: Theme = theme_named("yami") ?? fail NotFound {}
+    let cols: u64 = 20 + random.pick(140)
+    let color: bool = random.pick(2) == 1
+    let look: Look = Look { theme: th, color, art: color && cols >= 66, cols, pose: beat_pose(random.pick(1000).to_f64() / 1000.0), phase: random.pick(1000).to_f64() / 1000.0 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    render(mut out, sample(), look, DROP)
+    let text: str = out.to_str()?
+    let lines: Vec<str> = text.split("\n")
+    assert lines.len() == height(sample(), look) + 1
+    for line in lines { assert visible(line) <= cols }
+    assert color || !text.contains("\u{1b}")
+}
+
+test "the drop has a highlight, a dark side and air around it" {
+    let ink: Inks = inks(theme_named("blood") ?? fail NotFound {})
+    assert pixel(DROP, ink, REST, 1.0, 0, 0) is .None
+    let .Some(lit) = pixel(DROP, ink, REST, 1.0, 6, 15) else { fail NotFound {} }
+    let .Some(dark) = pixel(DROP, ink, REST, 1.0, 16, 20) else { fail NotFound {} }
+    assert lit.r > dark.r && lit.g > dark.g
+}
+
+priv fn red_pixels(v: Vessel, ink: Inks, full: f64) -> u64 {
+    let n: u64 = 0
+    // Above row 25, so without the pool.
+    for i in 0..25 * ART_COLS {
+        if pixel(v, ink, REST, full, i % ART_COLS, i / ART_COLS) is .Some(c) && c.r > c.g * 2.0 { n += 1 }
+    }
+    n
+}
+
+test "blood rises with memory use in every vessel" {
+    let ink: Inks = inks(theme_named("blood") ?? fail NotFound {})
+    for name in ["drop", "arch", "debian", "fedora", "manjaro", "ubuntu"] {
+        let v: Vessel = vessel_named(name) ?? fail NotFound {}
+        assert red_pixels(v, ink, 0.0) < red_pixels(v, ink, 0.3)
+        assert red_pixels(v, ink, 0.3) < red_pixels(v, ink, 0.7)
+        assert red_pixels(v, ink, 0.7) < red_pixels(v, ink, 1.0)
+        assert red_pixels(v, ink, 1.0) > 100
+    }
+}
+
+test "a system gets its own logo, then its family's, then the drop" {
+    let ink: Inks = inks(theme_named("blood") ?? fail NotFound {})
+    let arch: u64 = red_pixels(ARCH, ink, 1.0)
+    assert red_pixels(vessel_for("arch "), ink, 1.0) == arch
+    assert red_pixels(vessel_for("cachyos arch"), ink, 1.0) == arch
+    assert red_pixels(vessel_for("mint ubuntu debian"), ink, 1.0) == red_pixels(UBUNTU, ink, 1.0)
+    assert red_pixels(vessel_for("void "), ink, 1.0) == red_pixels(DROP, ink, 1.0)
+}
+
+test "options" {
+    let a: Args = parse_args(["--theme", "gold", "--logo=drop", "--seconds", "7", "--beat"])?
+    assert a.theme == "gold" && a.logo == "drop" && a.seconds == 7 && a.beat && !a.plain
+    let last: Args = parse_args(["--theme=gold", "--theme=void"])?
+    assert last.theme == "void"
+    for bad in ["--nope", "--theme", "--theme=", "--seconds=x", "--seconds=-1", "--beat=1", "drop"] {
+        assert (try parse_args([bad.clone()])).is_err()
+    }
+}
+
+test "dithering stays within its shades" {
+    for light in 1..65u64 {
+        for i in 0..16u64 { assert dither(light.to_u8(), 5, i % 4, i / 4) < 5 }
+    }
+    assert dither(1, 5, 0, 0) == 0 && dither(64, 5, 3, 3) == 4
+}
+
+test "a battery reading ages out and does not survive a reboot" {
+    let text: str = "b1\n1000\n80\n ↓\nend"
+    let .Some(c) = recall_charge(text, "b1", 1120) else { fail NotFound {} }
+    assert c.percent == 80 && c.arrow == " ↓"
+    assert recall_charge(text, "b1", 1121) is .None
+    assert recall_charge(text, "b1", 999) is .None
+    assert recall_charge(text, "b2", 1001) is .None
+    assert recall_charge("b1\n1000\n80", "b1", 1001) is .None
+}
+
+test "boot facts hold for one boot only" {
+    let .Some(f) = recall_fixed("b1\nLaptop\nCPU\n/t\nend", "b1") else { fail NotFound {} }
+    assert f.machine == "Laptop" && f.cpu == "CPU" && f.sensor == "/t"
+    assert recall_fixed("b1\nLaptop\nCPU\n/t\nend", "b2") is .None
+    assert recall_fixed("b1\nLaptop\nCPU\n/t", "b1") is .None
+    assert recall_fixed("\n\n\n\nend", "") is .None
+}

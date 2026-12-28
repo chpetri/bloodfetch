@@ -1,0 +1,395 @@
+/// System facts, read straight from `/proc`, `/sys` and one `statvfs` call. A fact that cannot be
+/// read is left out; nothing here fails or starts a process. Slow answers are remembered: package counts and
+/// card names until something they depend on changes, the battery for two minutes.
+namespace bloodfetch
+
+/// One line of the panel. `part` (0 to 1) puts a meter before the text.
+pub struct Fact { pub key: str, pub text: str, pub part: Option<f64> }
+
+pub struct Facts { pub system: str, pub user: str, pub host: str, pub list: Vec<Fact> }
+
+extern service Volume {
+    fn statvfs(path: std.ffi.CStr, @ptr mut buf: [u64]) -> i32 = "statvfs";
+}
+
+/// Up to `max` bytes of a small file without the white space at its end; empty when it
+/// cannot be read.
+priv fn head(path: str, max: u64) -> str needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max)
+        let _ = std.sys.Fs.read_at(fd, 0, max, mut buf) ?? 0
+        std.sys.Fs.close(move fd)?
+        let end: u64 = buf.len()
+        while end > 0 && buf.view_of()[end - 1] <= ' ' { end -= 1 }
+        buf.resize(end, 0)
+        std.bytes.Bytes.into_str(move buf)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+/// The text after `key` on the first line that starts with it, without quotes, `:` or `=`.
+pub fn field(text: str, key: str) -> str {
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(d, mut at)
+        // Both ends of a line and of an ASCII key are character boundaries.
+        if end - start <= key.len() || !text[start..end].starts_with(key) { continue }
+        let mark: u8 = d[start + key.len()]
+        if mark == '=' || mark == ':' { return text[start + key.len() + 1..end].trim().replace("\"", "") }
+    }
+    ""
+}
+
+/// The leading decimal number in `s`, or 0.
+pub fn number(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' || n > 100_000_000_000_000_000 { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// `kib` as GiB with one decimal.
+pub fn gib(kib: u64) -> str {
+    let tenths: u64 = (kib * 10 + 524_288) / 1_048_576
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// `secs` as days, hours and minutes, skipping what is zero.
+pub fn duration(secs: u64) -> str {
+    let d: u64 = secs / 86_400
+    let h: u64 = secs / 3600 % 24
+    let m: u64 = secs / 60 % 60
+    if d > 0 { "${d}d ${h}h ${m}m" } else if h > 0 { "${h}h ${m}m" } else { "${m}m" }
+}
+
+/// A CPU name without trademark noise and clock speed.
+pub fn tidy_cpu(name: str) -> str {
+    let s: str = name.replace("(R)", "").replace("(TM)", "").replace(" CPU", "").replace(" Processor", "")
+    let cut: u64 = s.find(" @") ?? s.len()
+    s[0..cut].trim()
+}
+
+priv fn base(path: str) -> str {
+    let at: u64 = std.text.rfind(path, "/") ?? return path.clone()
+    path[at + 1..path.len()].clone()
+}
+
+priv fn var(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn usage(key: str, used: u64, total: u64) -> Fact {
+    let part: f64 = if total == 0 { 0.0 } else { used.to_f64() / total.to_f64() }
+    Fact { key: key.clone(), text: "${gib(used)} / ${gib(total)} GiB", part: .Some(part) }
+}
+
+priv fn desktop() -> str needs { std.sys.Env } {
+    let kind: str = var("XDG_SESSION_TYPE")
+    let name: str = if var("NIRI_SOCKET") != "" { "niri" }
+        else if var("HYPRLAND_INSTANCE_SIGNATURE") != "" { "Hyprland" }
+        else if var("SWAYSOCK") != "" { "sway" }
+        else { var("XDG_CURRENT_DESKTOP") }
+    if name == "" || kind == "" || kind == "tty" { name } else { "$name · $kind" }
+}
+
+priv fn terminal() -> str needs { std.sys.Env } {
+    let program: str = var("TERM_PROGRAM")
+    if program != "" { return program }
+    let term: str = var("TERM")
+    if term.starts_with("xterm-") && term != "xterm-256color" { term[6..term.len()].clone() } else { term }
+}
+
+priv fn packages() -> str needs { std.sys.Fs } {
+    let text: str = ""
+    let pacman: u64 = (std.sys.Fs.list(PACMAN) ?? []).len()
+    // One entry is the database's version file.
+    if pacman > 1 { text = "${pacman - 1} pacman" }
+    let flatpak: u64 = (std.sys.Fs.list(FLATPAK) ?? []).len()
+    if flatpak > 0 { text = if text == "" { "$flatpak flatpak" } else { "$text · $flatpak flatpak" } }
+    text
+}
+
+priv fn cpu() -> str needs { std.sys.Fs } {
+    // Only the first core's block: the kernel fills this file core by core.
+    let name: str = tidy_cpu(field(head("/proc/cpuinfo", 1024), "model name\t"))
+    if name == "" { return name }
+    let present: str = head("/sys/devices/system/cpu/present", 64)
+    let dash: u64 = std.text.rfind(present, "-") ?? return name
+    let threads: u64 = number(present[dash + 1..present.len()]) + 1
+    let khz: u64 = number(head("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", 32))
+    if khz == 0 { return "$name · ${threads}T" }
+    "$name · ${threads}T · ${khz / 1_000_000}.${khz / 100_000 % 10} GHz"
+}
+
+/// The device name in a `pci.ids` file for hex ids such as `8086` and `9bcc`; the marketing name in
+/// brackets when there is one.
+pub fn pci_name(ids: [u8], vendor: str, device: str) -> str {
+    let n: u64 = ids.len()
+    let v: u64 = std.bytes.find(ids, 0, n, std.bytes.of_str("\n$vendor  "))
+    if v == n { return "" }
+    let want: Vec<u8> = std.bytes.of_str("\t$device  ")
+    let at: u64 = std.bytes.find_byte(ids, v + 1, n, '\n') + 1
+    while at < n && (ids[at] == '\t' || ids[at] == '#') {
+        let end: u64 = std.bytes.find_byte(ids, at, n, '\n')
+        if end - at > want.len() && std.bytes.find(ids, at, at + want.len(), want) == at {
+            let name: str = std.text.from_utf8_slice(ids[at + want.len()..end]) ?? ""
+            let open: u64 = name.find("[") ?? return name
+            let close: u64 = std.text.rfind(name, "]") ?? return name
+            return if close > open { name[open + 1..close].clone() } else { name }
+        }
+        at = end + 1
+    }
+    ""
+}
+
+priv fn pci_lookup(vendor: str, device: str) -> str needs { std.sys.Fs } {
+    let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(PCI_IDS)) ?? std.ReadMap.empty()
+    let name: str = pci_name(map.view_of(), vendor, device)
+    map.close() catch { std.os.Errno { .. } => {} }
+    let maker: str = match vendor { "8086" => "Intel ", "10de" => "NVIDIA ", "1002" => "AMD ", _ => "" }
+    if name == "" { name } else { "$maker$name" }
+}
+
+const PCI_IDS: str = "/usr/share/hwdata/pci.ids"
+const PACMAN: str = "/var/lib/pacman/local"
+const FLATPAK: str = "/var/lib/flatpak/app"
+
+/// The facts worth remembering between runs.
+pub struct Slow { pub packages: str, pub cards: Vec<str> }
+
+/// What cannot change before the next boot: `sensor` is the CPU temperature file, or empty.
+pub struct Fixed { pub boot: str, pub machine: str, pub cpu: str, pub sensor: str }
+
+/// The boot-long facts in `text`, unless they are from another boot or cut short.
+pub fn recall_fixed(text: str, boot: str) -> Option<Fixed> {
+    let l: Vec<str> = text.split("\n")
+    if boot == "" || l.len() != 5 || l[0] != boot || l[4] != "end" { return .None }
+    .Some(Fixed { boot: l[0].clone(), machine: l[1].clone(), cpu: l[2].clone(), sensor: l[3].clone() })
+}
+
+priv fn fixed_facts(cache: str) -> Fixed needs { std.sys.Fs } {
+    let boot: str = head("/proc/sys/kernel/random/boot_id", 64)
+    if cache != "" && recall_fixed(head(cache, 1024), boot) is .Some(hit) { return hit }
+    let fresh: Fixed = Fixed { boot: boot.clone(), machine: head("/sys/class/dmi/id/product_name", 256), cpu: cpu(), sensor: sensor() }
+    // A driver may still be loading early in the boot, so an incomplete answer is not kept.
+    if cache != "" && boot != "" && fresh.cpu != "" && fresh.sensor != "" {
+        let _ = save(cache, "$boot\n${fresh.machine}\n${fresh.cpu}\n${fresh.sensor}\nend")
+    }
+    fresh
+}
+
+/// When `path` last changed, or 0.
+priv fn changed(path: str) -> str needs { std.sys.Fs } {
+    try { "${std.sys.Fs.stat(path)?.modified.ns}" } catch { std.sys.IoError { .. } => "0" }
+}
+
+/// The cached facts in `text`, unless it is cut short or was written for another `stamp`.
+pub fn recall(text: str, stamp: str) -> Option<Slow> {
+    let lines: Vec<str> = text.split("\n")
+    let n: u64 = lines.len()
+    if n < 3 || lines[0] != stamp || lines[n - 1] != "end" { return .None }
+    .Some(Slow { packages: lines[1].clone(), cards: lines.slice(2, n - 1) })
+}
+
+/// Package counts and the names of the cards `ids` (`vendor:device`), from the file `cache` when it
+/// still holds. An empty `cache` means do not remember.
+pub fn slow_facts(ids: Vec<str>, cache: str) -> Slow needs { std.sys.Fs } {
+    let stamp: str = "1 ${changed(PACMAN)} ${changed(FLATPAK)} ${changed(PCI_IDS)} ${std.text.join(ids, " ")}"
+    if cache != "" && recall(head(cache, 4096), stamp) is .Some(hit) { return hit }
+    let fresh: Slow = Slow { packages: packages(), cards: [] }
+    for id in ids {
+        let colon: u64 = id.find(":") ?? continue
+        let name: str = pci_lookup(id[0..colon], id[colon + 1..id.len()])
+        if name != "" { fresh.cards.push(name) }
+    }
+    if cache != "" { remember(cache, stamp, fresh) }
+    fresh
+}
+
+priv fn remember(cache: str, stamp: str, s: Slow) needs { std.sys.Fs } {
+    let text: str = "$stamp\n${s.packages}\n"
+    for card in s.cards { text.push("$card\n") }
+    text.push("end")
+    let _ = save(cache, text)
+}
+
+/// Replaces the file in one step, so another shell never reads half of it. A cache that cannot be
+/// written only costs time.
+pub fn save(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// `bloodfetch`'s cache folder, or empty when there is no place for one.
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    let dir: str = var("XDG_CACHE_HOME")
+    if dir.starts_with("/") { return "$dir/bloodfetch" }
+    let home: str = var("HOME")
+    if home.starts_with("/") { "$home/.cache/bloodfetch" } else { "" }
+}
+
+/// Every graphics card as `vendor:device`, and every connected display.
+priv fn graphics() -> (Vec<str>, Vec<Fact>) needs { std.sys.Fs } {
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/sys/class/drm") ?? []]
+    names.sort()
+    let ids: Vec<str> = []
+    let screens: Vec<Fact> = []
+    for name in names {
+        if !name.starts_with("card") { continue }
+        let dir: str = "/sys/class/drm/$name"
+        let dash: u64 = name.find("-") ?? name.len()
+        if dash == name.len() {
+            let vendor: str = head("$dir/device/vendor", 16).replace("0x", "")
+            let device: str = head("$dir/device/device", 16).replace("0x", "")
+            if vendor != "" && device != "" { ids.push("$vendor:$device") }
+        } else if head("$dir/status", 16) == "connected" {
+            let modes: str = head("$dir/modes", 256)
+            let end: u64 = modes.find("\n") ?? modes.len()
+            if end > 0 {
+                let port: str = name[dash + 1..name.len()]
+                screens.push(Fact { key: "display", text: "${modes[0..end]} · $port", part: .None })
+            }
+        }
+    }
+    (ids, screens)
+}
+
+/// The CPU's temperature file.
+priv fn sensor() -> str needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("/sys/class/hwmon") ?? [] {
+        let dir: str = "/sys/class/hwmon/${e.name}"
+        let name: str = head("$dir/name", 32)
+        if name == "coretemp" || name == "k10temp" || name == "zenpower" { return "$dir/temp1_input" }
+    }
+    ""
+}
+
+priv fn heat(path: str) -> Option<Fact> needs { std.sys.Fs } {
+    if path == "" { return .None }
+    let c: u64 = number(head(path, 16)) / 1000
+    if c == 0 { return .None }
+    .Some(Fact { key: "heat", text: "$c °C", part: .Some(c.to_f64() / 100.0) })
+}
+
+/// Seconds a battery reading is good for. Asking the laptop's controller takes longer than all the
+/// other facts together, about 6 ms, and the charge hardly moves in that time.
+const BATTERY_SECS: u64 = 120
+
+/// Charge in percent and an arrow for its direction.
+pub struct Charge { pub percent: u64, pub arrow: str }
+
+/// The reading in `text` when it is from this boot and at most `BATTERY_SECS` old at `now`.
+pub fn recall_charge(text: str, boot: str, now: u64) -> Option<Charge> {
+    let l: Vec<str> = text.split("\n")
+    if boot == "" || l.len() != 5 || l[0] != boot || l[4] != "end" { return .None }
+    let then: u64 = number(l[1])
+    if now < then || now - then > BATTERY_SECS { return .None }
+    .Some(Charge { percent: number(l[2]), arrow: l[3].clone() })
+}
+
+priv fn charge() -> Option<Charge> needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("/sys/class/power_supply") ?? [] {
+        if !e.name.starts_with("BAT") { continue }
+        let dir: str = "/sys/class/power_supply/${e.name}"
+        let level: str = head("$dir/capacity", 8)
+        if level == "" { continue }
+        let arrow: str = match head("$dir/status", 24) { "Charging" => " ↑", "Discharging" => " ↓", _ => "" }
+        return .Some(Charge { percent: number(level), arrow })
+    }
+    .None
+}
+
+/// `now` is the uptime in seconds, which also counts sleep.
+priv fn battery(cache: str, boot: str, now: u64) -> Option<Fact> needs { std.sys.Fs } {
+    let known: Option<Charge> = if cache == "" { .None } else { recall_charge(head(cache, 256), boot, now) }
+    let c: Charge = match known {
+        .Some(k) => k,
+        .None => {
+            let .Some(fresh) = charge() else { return .None }
+            if cache != "" && boot != "" { let _ = save(cache, "$boot\n$now\n${fresh.percent}\n${fresh.arrow}\nend") }
+            fresh
+        }
+    }
+    .Some(Fact { key: "battery", text: "${c.percent} %${c.arrow}", part: .Some(c.percent.to_f64() / 100.0) })
+}
+
+/// Used and total KiB of the root file system.
+priv fn root_volume() -> (u64, u64) needs { Volume } {
+    // `struct statvfs` on 64-bit Linux: block size, fragment size, blocks, free, available, ...
+    let raw: Vec<u64> = Vec.filled(16, 0)
+    let ok: i32 = Volume.statvfs(c"/", mut raw.items.slice_mut(0, 16))
+    if ok != 0 || raw[2] < raw[3] { return (0, 0) }
+    let unit: u64 = raw[1] / 512
+    ((raw[2] - raw[3]) * unit / 2, raw[2] * unit / 2)
+}
+
+priv fn add(mut list: Vec<Fact>, key: str, text: str) {
+    if text != "" { list.push(Fact { key: key.clone(), text: text.clone(), part: .None }) }
+}
+
+/// Everything the panel shows. `cache` is the folder to remember slow facts in, or empty.
+pub fn gather(cache: str) -> Facts needs { std.sys.Fs, std.sys.Env, Volume } {
+    let list: Vec<Fact> = Vec.with_capacity(20)
+    let up: u64 = number(head("/proc/uptime", 64))
+    let fixed: Fixed = fixed_facts(if cache == "" { "" } else { "$cache/boot" })
+    let release: str = head("/etc/os-release", 4096)
+    let named: str = field(release, "PRETTY_NAME")
+    add(mut list, "os", if named == "" { "Linux" } else { named })
+    add(mut list, "kernel", head("/proc/sys/kernel/osrelease", 256))
+    add(mut list, "machine", fixed.machine)
+    add(mut list, "cpu", fixed.cpu)
+    let (ids, screens) = graphics()
+    let slow: Slow = slow_facts(ids, if cache == "" { "" } else { "$cache/facts" })
+    for card in slow.cards { add(mut list, "gpu", card) }
+    for s in move screens { list.push(move s) }
+    add(mut list, "desktop", desktop())
+    let shell: str = var("SHELL")
+    add(mut list, "shell", base(shell))
+    add(mut list, "terminal", terminal())
+    add(mut list, "packages", slow.packages)
+    add(mut list, "uptime", duration(up))
+    let mem: str = head("/proc/meminfo", 4096)
+    let total: u64 = number(field(mem, "MemTotal"))
+    let free: u64 = number(field(mem, "MemAvailable"))
+    if total > free { list.push(usage("memory", total - free, total)) }
+    let swap: u64 = number(field(mem, "SwapTotal"))
+    let swap_free: u64 = number(field(mem, "SwapFree"))
+    if swap > 0 && swap >= swap_free { list.push(usage("swap", swap - swap_free, swap)) }
+    let (used, size) = root_volume()
+    if size > 0 { list.push(usage("disk", used, size)) }
+    if battery(if cache == "" { "" } else { "$cache/battery" }, fixed.boot, up) is .Some(f) { list.push(f) }
+    if heat(fixed.sensor) is .Some(f) { list.push(f) }
+    let user: str = var("USER")
+    let system: str = "${field(release, "ID")} ${field(release, "ID_LIKE")}"
+    Facts { system, user: if user == "" { "you" } else { user }, host: head("/proc/sys/kernel/hostname", 256), list }
+}
+
+/// A machine that does not exist, so that screenshots give nothing away.
+pub fn demo_facts() -> Facts {
+    let list: Vec<Fact> = []
+    add(mut list, "os", "Arch Linux")
+    add(mut list, "kernel", "6.66.6-arch1-1")
+    add(mut list, "machine", "Transfusion T-800")
+    add(mut list, "cpu", "Hemoglobin H4 · 16T · 5.0 GHz")
+    add(mut list, "gpu", "Plasma RX 1897")
+    add(mut list, "display", "2560x1440 · DP-1")
+    add(mut list, "desktop", "Hyprland")
+    add(mut list, "shell", "fish")
+    add(mut list, "terminal", "ghostty")
+    add(mut list, "packages", "1337 pacman")
+    add(mut list, "uptime", "3d 7h 12m")
+    list.push(usage("memory", 20_132_659, 33_554_432))
+    list.push(usage("disk", 429_496_729, 1_073_741_824))
+    list.push(Fact { key: "battery", text: "82 % ↑", part: .Some(0.82) })
+    list.push(Fact { key: "heat", text: "37 °C", part: .Some(0.37) })
+    Facts { system: "arch", user: "count", host: "castle", list }
+}

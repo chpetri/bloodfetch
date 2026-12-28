@@ -1,0 +1,93 @@
+/// Draws a vessel in dithered pixels, filled with blood as high as memory is in use, over a pool.
+namespace bloodfetch
+
+/// What a frame of the vessel looks like: `swell` scales it, `ring` (0 to 1) spreads the ripple,
+/// `slosh` is the height of the waves inside.
+@derive(Copy)
+pub struct Pose { pub swell: f64, pub ring: f64, pub slosh: f64 }
+
+pub const REST: Pose = Pose { swell: 1.0, ring: 0.6, slosh: 0.0 }
+
+/// Distance from the middle of the pool, 1 to 64, and 0 outside it.
+const POOL: [u8; 660] = pool_all()
+
+const BAYER: [u64; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+
+priv fn pool_all() -> [u8; 660] {
+    let out: [u8; 660] = [0; 660]
+    for i in 0..PIXELS {
+        let x: f64 = (i % ART_COLS).to_f64() - 10.5
+        let y: f64 = (i / ART_COLS).to_f64() + 0.5 - 27.5
+        let d: f64 = (x * x + y * y * 20.0).sqrt() / 10.6
+        if d < 1.0 { out[i] = (1.0 + 63.0 * d).to_u8() }
+    }
+    out
+}
+
+/// The colours a vessel is drawn with, dark to light.
+pub struct Inks { pub blood: Vec<Rgb>, pub glass: Vec<Rgb> }
+
+pub fn inks(th: Theme) -> Inks {
+    Inks {
+        blood: [ramp(th, 0.04), ramp(th, 0.28), ramp(th, 0.5), ramp(th, 0.68), ramp(th, 1.0)]
+        glass: [rgb(38.0, 35.0, 36.0), rgb(74.0, 69.0, 68.0), rgb(134.0, 126.0, 120.0), STONE_LIGHT]
+    }
+}
+
+/// Which of `steps` neighbouring shades a `light` from 1 to 64 gets at this pixel.
+pub fn dither(light: u8, steps: u64, px: u64, py: u64) -> u64 {
+    let x: u64 = (light.to_u64() - 1) * (steps - 1) * 16 / 63
+    let up: u64 = if x % 16 > BAYER[py % 4 * 4 + px % 4] { 1 } else { 0 }
+    x / 16 + up
+}
+
+/// The pixel at (`px`, `py`), or `None` where the terminal shows. `full` (0 to 1) is how high the
+/// blood stands.
+pub fn pixel(v: Vessel, ink: Inks, pose: Pose, full: f64, px: u64, py: u64) -> Option<Rgb> {
+    let x: f64 = 11.0 + (px.to_f64() - 10.5) / pose.swell
+    let y: f64 = v.foot - (v.foot - py.to_f64() - 0.5) / pose.swell
+    if x >= 0.0 && x < 22.0 && y >= 0.0 && y < 30.0 {
+        let at: u64 = y.to_u64() * ART_COLS + x.to_u64()
+        if v.blood[at] > 0 {
+            let wave: f64 = if pose.slosh > 0.0 { pose.slosh * (x * 0.45 + pose.ring * 12.566).sin() } else { 0.0 }
+            let deep: f64 = y - (v.foot - (v.foot - v.top) * clamp01(full)) - wave
+            if deep >= 1.0 { return .Some(ink.blood[dither(v.blood[at], 5, px, py)]) }
+            if deep >= 0.0 { return .Some(ink.blood[4]) }
+            // The darkest glass is no pixel at all.
+            let g: u64 = dither(v.glass[at], 5, px, py)
+            return if g == 0 { .None } else { .Some(ink.glass[g - 1]) }
+        }
+    }
+    let far: u8 = POOL[py * ART_COLS + px]
+    if far == 0 { return .None }
+    let d: f64 = far.to_f64() / 64.0
+    let wave: f64 = clamp01(1.0 - (d - pose.ring).abs() / 0.25)
+    let p: u64 = dither((1.0 + 63.0 * clamp01(0.18 + 0.62 * wave * (1.2 - pose.ring))).to_u8(), 5, px, py)
+    if p == 0 { .None } else { .Some(ink.blood[p - 1]) }
+}
+
+/// Row `row` of the picture as `ART_COLS` cells. Neighbours of one colour share an escape.
+pub fn art_row(mut out: std.bytes.Bytes, v: Vessel, ink: Inks, pose: Pose, full: f64, row: u64) {
+    let last_fg: Option<Rgb> = .None
+    let last_bg: Option<Rgb> = .None
+    for px in 0..ART_COLS {
+        let top: Option<Rgb> = pixel(v, ink, pose, full, px, row * 2)
+        let low: Option<Rgb> = pixel(v, ink, pose, full, px, row * 2 + 1)
+        let (front, back, mark) = match (top, low) {
+            (.Some(a), .Some(b)) => if a == b { (top, last_bg, "█") } else { (top, low, "▀") },
+            (.Some(_), .None) => (top, low, "▀"),
+            (.None, .Some(_)) => (low, top, "▄"),
+            (.None, .None) => (last_fg, low, " "),
+        }
+        if back != last_bg {
+            match back { .Some(c) => bg(mut out, c), .None => out.push_str("\u{1b}[49m") }
+            last_bg = back
+        }
+        if front != last_fg {
+            if front is .Some(c) { fg(mut out, c) }
+            last_fg = front
+        }
+        out.push_str(mark)
+    }
+    reset(mut out)
+}

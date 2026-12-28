@@ -1,0 +1,188 @@
+/// `bloodfetch`: system facts next to the system's logo, filled with blood. `--beat` makes it beat.
+namespace bloodfetch
+
+pub const VERSION: str = "bloodfetch 0.2.0"
+
+const KEY_COLS: u64 = 10
+const METER_COLS: u64 = 18
+const GAP: u64 = 4
+/// Below this width the drop makes room for the facts.
+const WIDE: u64 = 66
+const FRAME_NS: u64 = 33_000_000
+const BEAT_SECS: f64 = 1.15
+
+/// How to draw: `phase` below 0 is the still picture.
+@derive(Copy)
+pub struct Look { pub theme: Theme, pub color: bool, pub art: bool, pub cols: u64, pub pose: Pose, pub phase: f64 }
+
+/// The drop and the ripple `p` (0 to 1) into a heartbeat: two quick swells, then rest.
+pub fn beat_pose(p: f64) -> Pose {
+    Pose { swell: 0.93 + 0.07 * bump(p, 0.12, 0.10) + 0.045 * bump(p, 0.34, 0.12), ring: p, slosh: 1.3 * (1.0 - p) }
+}
+
+priv fn bump(p: f64, at: f64, width: f64) -> f64 {
+    let d: f64 = (p - at) / width
+    1.0 / (1.0 + d * d * d * d)
+}
+
+/// Lines `render` draws for `f`, margins included.
+pub fn height(f: Facts, look: Look) -> u64 { body_rows(f, look) + 2 }
+
+priv fn body_rows(f: Facts, look: Look) -> u64 {
+    let n: u64 = f.list.len() + 4
+    if look.art && n < ART_ROWS { ART_ROWS } else { n }
+}
+
+/// How full the drop is: memory in use, or half when that is unknown.
+pub fn level(f: Facts) -> f64 {
+    for x in f.list {
+        if x.key == "memory" && x.part is .Some(p) { return p }
+    }
+    0.5
+}
+
+priv fn heading(mut out: std.bytes.Bytes, f: Facts, look: Look) {
+    if !look.color {
+        out.push_str("${f.user}@${f.host}")
+        return
+    }
+    let th: Theme = look.theme
+    out.push_str("\u{1b}[1m")
+    fg(mut out, th.hot)
+    out.push_str(f.user)
+    fg(mut out, STONE)
+    out.push_str("@")
+    out.push_str("\u{1b}[39m")
+    out.push_str(f.host)
+    reset(mut out)
+}
+
+priv fn fact_line(mut out: std.bytes.Bytes, f: Fact, look: Look, room: u64) {
+    if look.color { fg(mut out, STONE) }
+    out.push_str(f.key)
+    for _ in columns(f.key)..KEY_COLS { out.push_byte(' ') }
+    let left: u64 = if room > KEY_COLS { room - KEY_COLS } else { 0 }
+    if f.part is .Some(part) && left > METER_COLS + 6 {
+        meter(mut out, look.theme, part, METER_COLS, look.color)
+        out.push_str("  ")
+        left -= METER_COLS + 2
+    }
+    if look.color { out.push_str("\u{1b}[39m") }
+    out.push_str(fit(f.text, left))
+}
+
+/// The terminal's own eight colours.
+priv fn swatches(mut out: std.bytes.Bytes) {
+    for i in 0..8u64 {
+        out.push_str("\u{1b}[3")
+        out.push_u64(i)
+        out.push_str("m▄▄")
+    }
+    reset(mut out)
+}
+
+/// The whole panel.
+pub fn render(mut out: std.bytes.Bytes, f: Facts, look: Look, v: Vessel) {
+    let n: u64 = f.list.len()
+    let rows: u64 = body_rows(f, look)
+    let skip: u64 = if look.art { (rows - ART_ROWS) / 2 } else { 0 }
+    let ink: Inks = inks(look.theme)
+    let full: f64 = level(f)
+    let indent: u64 = if look.art { 2 + ART_COLS + GAP } else { 2 }
+    let room: u64 = if look.cols > indent + 1 { look.cols - indent - 1 } else { 0 }
+    let eol: str = if look.color { "\u{1b}[K\n" } else { "\n" }
+    out.push_str(eol)
+    for row in 0..rows {
+        out.push_str("  ")
+        if look.art {
+            if row >= skip && row < skip + ART_ROWS {
+                art_row(mut out, v, ink, look.pose, full, row - skip)
+            } else {
+                for _ in 0..ART_COLS { out.push_byte(' ') }
+            }
+            for _ in 0..GAP { out.push_byte(' ') }
+        }
+        if row == 0 { heading(mut out, f, look) }
+        else if row == 1 { trace(mut out, look.theme, if room < 40 { room } else { 40 }, look.phase, look.color) }
+        else if row < n + 2 { fact_line(mut out, f.list[row - 2], look, room) }
+        else if row == n + 3 && look.color && room >= 34 { swatches(mut out) }
+        if look.color { reset(mut out) }
+        out.push_str(eol)
+    }
+    out.push_str(eol)
+}
+
+/// Terminal columns and rows of standard output, `(0, 0)` when it has none.
+priv fn screen() -> (u64, u64) needs { std.os.Libc } {
+    try {
+        let w: std.sys.Winsize = std.os.term_winsize(1)?
+        (w.cols.to_u64(), w.rows.to_u64())
+    } catch { std.os.Errno { .. } => (0, 0) }
+}
+
+/// Redraws in place until a signal arrives or `seconds` pass; 0 means no limit.
+priv fn beat(f: Facts, look: Look, v: Vessel, seconds: u64) needs { std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    let watcher: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move watcher) catch { std.sys.IoError { .. } => {} }
+    let start: u64 = std.perf.now_ns()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32768)
+    out.push_str("\u{1b}[?25l")
+    loop {
+        let t: f64 = (std.perf.now_ns() - start).to_f64() / 1_000_000_000.0
+        let frame: Look = Look { pose: beat_pose(fract(t / BEAT_SECS)), phase: fract(t / (BEAT_SECS * 2.0)), ..look }
+        // Synchronized output: the terminal shows whole frames only.
+        out.push_str("\u{1b}[?2026h")
+        render(mut out, f, frame, v)
+        out.push_str("\u{1b}[?2026l")
+        std.sys.Stdio.write_out(out)?
+        out.clear()
+        let done: bool = seconds > 0 && t >= seconds.to_f64()
+        if done || std.sys.Signals.wait(watcher, .Some(FRAME_NS))?.is_some() { break }
+        out.push_str("\u{1b}[")
+        out.push_u64(height(f, look))
+        out.push_byte('A')
+        out.push_byte('\r')
+    }
+    std.sys.Stdio.write_out("\u{1b}[?25h")?
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodfetch: $why")
+    2
+}
+
+priv fn say(text: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.os.Libc } {
+    let c: Args = try { parse_args(std.os.args())? } catch { BadArgs { why } => return refuse(why) }
+    if c.help || c.version { return say(if c.help { HELP } else { "$VERSION\n" }) }
+    let .Some(theme) = theme_named(c.theme) else {
+        return refuse("no theme '${c.theme}'; try blood, yami, venom, gold or void")
+    }
+    let chosen: Option<Vessel> = vessel_named(c.logo)
+    if chosen is .None && c.logo != "system" {
+        return refuse("no logo '${c.logo}'; try system, drop, arch, debian, fedora, manjaro or ubuntu")
+    }
+    let tty: bool = std.sys.Stdio.is_tty(1)
+    let color: bool = !c.plain && (c.force || tty && (std.sys.Env.var("NO_COLOR") ?? "") == "")
+    let (cols, lines) = screen()
+    let width: u64 = if cols == 0 { 100 } else { cols }
+    let look: Look = Look { theme, color, art: color && !c.no_art && width >= WIDE, cols: width, pose: REST, phase: -1.0 }
+    let facts: Facts = if c.demo { demo_facts() } else { provide { Volume } { gather(if c.no_cache { "" } else { cache_dir() }) } }
+    let v: Vessel = chosen ?? vessel_for(facts.system)
+    try {
+        if c.beat && color && tty && lines > height(facts, look) {
+            beat(facts, look, v, c.seconds)?
+            0
+        } else {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32768)
+            render(mut out, facts, look, v)
+            say(out)
+        }
+    } catch { std.sys.IoError { .. } => 1 }
+}
