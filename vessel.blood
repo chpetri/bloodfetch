@@ -5,7 +5,6 @@ namespace bloodfetch
 pub const ART_COLS: u64 = 22
 /// Two pixels share a cell.
 pub const ART_ROWS: u64 = 15
-const TALL: u64 = 30
 const PIXELS: u64 = 660
 
 /// Light from 1 to 64 for each pixel, 0 outside: `blood` where it is full, `glass` where it is

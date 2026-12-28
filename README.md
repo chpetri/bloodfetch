@@ -8,26 +8,30 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img src="docs/speed-light.svg" width="760" alt="Median time per run: bloodfetch 0.41 ms, bloodfetch with nothing remembered 1.35 ms, fastfetch 2.88 ms">
+  <img src="docs/speed-light.svg" width="752" alt="Distribution of 3000 runs each: bloodfetch around 0.44 ms, bloodfetch --no-cache around 1.73 ms, fastfetch around 2.98 ms">
 </picture>
 
-| | bloodfetch | fastfetch 2.73.1 |
-| --- | ---: | ---: |
-| Median time per run | **0.41 ms** | 2.88 ms |
-| Program size | **485 KiB**, static | 1995 KiB, plus shared libraries |
+| Command | Mean [ms] | Min [ms] | Max [ms] | Relative | Memory |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `bloodfetch` | **0.44 ± 0.03** | 0.36 | 0.57 | **1.0** | 3.6 MiB |
+| `bloodfetch --no-cache` | 1.73 ± 0.64 | 1.24 | 10.99 | 3.9 | 6.2 MiB |
+| `fastfetch` | 2.98 ± 1.47 | 2.56 | 81.41 | 6.7 | 14.4 MiB |
+
+The program is **485 KiB**, static. fastfetch is 1995 KiB plus shared libraries.
 
 <details>
-<summary>How it was measured</summary>
+<summary>Measure it yourself</summary>
 
 <br>
 
-`bbench -N` on one laptop, runs back to back, output to `/dev/null`: `bloodfetch --force`, `bloodfetch --force --no-cache`, and fastfetch with similar modules:
+[hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0 on one laptop, fastfetch 2.73.1 with similar modules:
 
 ```sh
-fastfetch --pipe false -c none -s title:os:host:kernel:uptime:packages:shell:display:wm:terminal:cpu:gpu:memory:swap:disk:battery
+hyperfine -N -w 50 -r 3000 'bloodfetch --force' 'bloodfetch --force --no-cache' \
+  'fastfetch --pipe false -c none -s title:os:host:kernel:uptime:packages:shell:display:wm:terminal:cpu:gpu:memory:swap:disk:battery'
 ```
 
-The two do not print exactly the same facts. After a pause both take longer, because caches and the processor have gone to sleep. On a laptop, the first run in two minutes also waits about 6 ms for the battery.
+The two do not print exactly the same facts. These are runs back to back. After a pause both take longer, because caches and the processor have gone to sleep. On a laptop, the first run in two minutes also waits about 6 ms for the battery.
 
 </details>
 
