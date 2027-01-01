@@ -44,8 +44,8 @@ Slow answers are cached in `~/.cache/bloodfetch`. Package counts and GPU names s
 For x86-64 Linux:
 
 ```sh
-curl -fLO https://github.com/chpetri/bloodfetch/releases/latest/download/bloodfetch-linux-x86_64
-curl -fLO https://github.com/chpetri/bloodfetch/releases/latest/download/SHA256SUMS.txt
+curl -fLO https://github.com/Project-Sanguine/bloodfetch/releases/latest/download/bloodfetch-linux-x86_64
+curl -fLO https://github.com/Project-Sanguine/bloodfetch/releases/latest/download/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
 install -Dm755 bloodfetch-linux-x86_64 ~/.local/bin/bloodfetch
 ```
